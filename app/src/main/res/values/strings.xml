@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">远程安装</string>
+    <string name="server_address">服务器地址</string>
+    <string name="instructions">操作说明</string>
+    <string name="instructions_text">1. 在PC浏览器中打开上述地址\n2. 上传APK文件，自动安装\n3. 在文件列表页面管理已上传的APK</string>
+    <string name="server_status">服务器状态</string>
+    <string name="server_running">运行中</string>
+    <string name="server_stopped">已停止</string>
+    <string name="server_unauthorized">未授权</string>
+    <string name="install_files">安装包管理</string>
+    <string name="grant_permission">授予安装权限</string>
+    <string name="permission_required">需要安装权限</string>
+    <string name="file_list">文件列表</string>
+    <string name="install">安装</string>
+    <string name="delete">删除</string>
+    <string name="no_files">暂无文件</string>
+</resources>
+
