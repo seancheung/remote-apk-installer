@@ -34,6 +34,11 @@
             android:label="@string/file_list"
             android:exported="false" />
 
+        <!-- 接收 PackageInstaller Session 的安装结果回调（XAPK 等多 APK 安装路径专用） -->
+        <receiver
+            android:name=".InstallResultReceiver"
+            android:exported="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

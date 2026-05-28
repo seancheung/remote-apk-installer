@@ -10,18 +10,22 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.FileProvider;
 import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class FileListActivity extends AppCompatActivity {
     private static final String TAG = "FileListActivity";
     private LinearLayout fileListContainer;
     private TextView tvNoFiles;
     private File uploadDir;
+    private final ExecutorService installExecutor = Executors.newSingleThreadExecutor();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -49,7 +53,10 @@ public class FileListActivity extends AppCompatActivity {
     private void loadFileList() {
         fileListContainer.removeAllViews();
 
-        File[] files = uploadDir.listFiles((dir, name) -> name.toLowerCase().endsWith(".apk"));
+        File[] files = uploadDir.listFiles((dir, name) -> {
+            String lower = name.toLowerCase();
+            return lower.endsWith(".apk") || XapkInstaller.isXapk(lower);
+        });
         
         if (files == null || files.length == 0) {
             tvNoFiles.setVisibility(View.VISIBLE);
@@ -137,6 +144,10 @@ public class FileListActivity extends AppCompatActivity {
     }
 
     private void installApk(File apkFile) {
+        if (XapkInstaller.isXapk(apkFile.getName())) {
+            installXapk(apkFile);
+            return;
+        }
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -160,13 +171,35 @@ public class FileListActivity extends AppCompatActivity {
         }
     }
 
+    /** 后台解压并通过 PackageInstaller 提交安装；UI 仅显示一次 Toast 提示。 */
+    private void installXapk(File xapkFile) {
+        Toast.makeText(this, "正在解压 " + xapkFile.getName() + "...", Toast.LENGTH_SHORT).show();
+        installExecutor.submit(() -> {
+            try {
+                XapkInstaller.install(getApplicationContext(), xapkFile, xapkFile.getName());
+            } catch (Exception e) {
+                Log.e(TAG, "安装XAPK失败", e);
+                InstallStatusTracker.get().set(InstallStatusTracker.State.FAILED,
+                        "安装失败：" + e.getMessage());
+                runOnUiThread(() -> Toast.makeText(FileListActivity.this,
+                        "安装失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
     private void deleteApk(File apkFile) {
         if (apkFile.delete()) {
-            Log.d(TAG, "删除APK: " + apkFile.getName());
+            Log.d(TAG, "删除文件: " + apkFile.getName());
             loadFileList(); // 刷新列表
         } else {
-            Log.e(TAG, "删除APK失败: " + apkFile.getName());
+            Log.e(TAG, "删除文件失败: " + apkFile.getName());
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        installExecutor.shutdownNow();
     }
 
     private String formatFileSize(long bytes) {

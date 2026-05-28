@@ -1,14 +1,17 @@
 # Remote Installer
 
-Android TV应用，用于远程推送安装APK文件。
+Android TV应用，用于远程推送安装APK / XAPK文件。
 
 ## 功能特性
 
 - 在Android TV上显示内网IP地址和端口号
 - PC浏览器访问该地址，显示美观的上传界面
-- 支持拖拽上传APK文件
-- 自动安装APK
+- 支持拖拽上传 `.apk` / `.xapk` / `.apks` / `.apkm`
+- APK 走系统安装确认对话框；XAPK 自动解压并通过 `PackageInstaller` Session API 原子安装其中的 base + split APK
+- 网页端轮询 `/status` 实时显示 TV 端的解压 / 安装 / 成功 / 失败状态
 - 管理上传的安装包
+
+> XAPK 支持范围：仅安装容器内的 split APK。容器内附带的 OBB 数据文件**不会**被写入 `/Android/obb/<包名>/`，如需 OBB 请通过其它方式放置到设备。
 
 ## 系统要求
 
@@ -58,8 +61,8 @@ Android TV应用，用于远程推送安装APK文件。
 1. 将应用安装到Android TV设备
 2. 打开应用，查看显示的IP地址和端口号（例如：http://192.168.1.100:8080）
 3. 在PC浏览器中打开该地址
-4. 上传APK文件
-5. TV端会自动安装APK
+4. 上传APK或XAPK文件
+5. TV端会自动安装（首次安装需要在 TV 端确认系统安装对话框）
 
 ## 技术栈
 

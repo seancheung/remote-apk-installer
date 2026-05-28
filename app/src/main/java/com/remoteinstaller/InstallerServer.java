@@ -3,7 +3,6 @@ package com.remoteinstaller;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
-import android.os.AsyncTask;
 import android.os.Build;
 import android.util.Log;
 import androidx.core.content.FileProvider;
@@ -14,11 +13,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class InstallerServer extends NanoHTTPD {
     private static final String TAG = "InstallerServer";
-    private Context context;
-    private File uploadDir;
+    private final Context context;
+    private final File uploadDir;
+    private final ExecutorService installExecutor = Executors.newSingleThreadExecutor();
 
     public InstallerServer(int port, Context context) {
         super(port);
@@ -28,11 +30,17 @@ public class InstallerServer extends NanoHTTPD {
             uploadDir.mkdirs();
         }
     }
-    
+
     @Override
     public void start() throws IOException {
         // 设置超时时间为5分钟（300000毫秒），足够处理大文件上传
         super.start(300000, false);
+    }
+
+    @Override
+    public void stop() {
+        super.stop();
+        installExecutor.shutdownNow();
     }
 
     @Override
@@ -42,6 +50,14 @@ public class InstallerServer extends NanoHTTPD {
 
         if (Method.GET.equals(method) && "/".equals(uri)) {
             return newFixedLengthResponse(Response.Status.OK, "text/html", getUploadPage());
+        }
+
+        if (Method.GET.equals(method) && "/status".equals(uri)) {
+            Response r = newFixedLengthResponse(Response.Status.OK,
+                    "application/json; charset=utf-8",
+                    InstallStatusTracker.get().toJson());
+            r.addHeader("Cache-Control", "no-store");
+            return r;
         }
 
         if (Method.POST.equals(method) && "/upload".equals(uri)) {
@@ -57,7 +73,7 @@ public class InstallerServer extends NanoHTTPD {
                 "<head>\n" +
                 "    <meta charset=\"UTF-8\">\n" +
                 "    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n" +
-                "    <title>远程安装 - 上传APK</title>\n" +
+                "    <title>远程安装 - 上传 APK / XAPK</title>\n" +
                 "    <style>\n" +
                 "        * { margin: 0; padding: 0; box-sizing: border-box; }\n" +
                 "        body {\n" +
@@ -177,6 +193,31 @@ public class InstallerServer extends NanoHTTPD {
                 "            color: #721c24;\n" +
                 "            border: 1px solid #f5c6cb;\n" +
                 "        }\n" +
+                "        .message.info {\n" +
+                "            background: #e7f1ff;\n" +
+                "            color: #0c4a89;\n" +
+                "            border: 1px solid #b8d4ff;\n" +
+                "        }\n" +
+                "        .status-panel {\n" +
+                "            display: none;\n" +
+                "            margin-top: 20px;\n" +
+                "            padding: 15px;\n" +
+                "            background: #f8f9fa;\n" +
+                "            border-radius: 10px;\n" +
+                "            border: 1px solid #dee2e6;\n" +
+                "        }\n" +
+                "        .status-label {\n" +
+                "            font-size: 12px;\n" +
+                "            color: #888;\n" +
+                "            text-transform: uppercase;\n" +
+                "            letter-spacing: 0.5px;\n" +
+                "            margin-bottom: 6px;\n" +
+                "        }\n" +
+                "        .status-text {\n" +
+                "            font-size: 16px;\n" +
+                "            color: #333;\n" +
+                "            font-weight: 500;\n" +
+                "        }\n" +
                 "        .file-info {\n" +
                 "            margin-top: 15px;\n" +
                 "            padding: 15px;\n" +
@@ -198,15 +239,15 @@ public class InstallerServer extends NanoHTTPD {
                 "<body>\n" +
                 "    <div class=\"container\">\n" +
                 "        <h1>📱 远程安装</h1>\n" +
-                "        <p class=\"subtitle\">上传APK文件到Android TV</p>\n" +
+                "        <p class=\"subtitle\">上传 APK 或 XAPK 到 Android TV</p>\n" +
                 "        \n" +
                 "        <div class=\"upload-area\" id=\"uploadArea\">\n" +
                 "            <div class=\"upload-icon\">📦</div>\n" +
-                "            <div class=\"upload-text\">点击或拖拽APK文件到此处</div>\n" +
-                "            <div class=\"upload-hint\">支持.apk格式文件</div>\n" +
+                "            <div class=\"upload-text\">点击或拖拽 APK / XAPK 到此处</div>\n" +
+                "            <div class=\"upload-hint\">支持 .apk / .xapk / .apks / .apkm</div>\n" +
                 "        </div>\n" +
                 "        \n" +
-                "        <input type=\"file\" id=\"fileInput\" accept=\".apk\">\n" +
+                "        <input type=\"file\" id=\"fileInput\" accept=\".apk,.xapk,.apks,.apkm\">\n" +
                 "        \n" +
                 "        <div class=\"file-info\" id=\"fileInfo\">\n" +
                 "            <div class=\"file-name\" id=\"fileName\"></div>\n" +
@@ -222,6 +263,11 @@ public class InstallerServer extends NanoHTTPD {
                 "        </div>\n" +
                 "        \n" +
                 "        <div class=\"message\" id=\"message\"></div>\n" +
+                "        \n" +
+                "        <div class=\"status-panel\" id=\"statusPanel\">\n" +
+                "            <div class=\"status-label\">TV 端状态</div>\n" +
+                "            <div class=\"status-text\" id=\"statusText\">等待中...</div>\n" +
+                "        </div>\n" +
                 "    </div>\n" +
                 "    \n" +
                 "    <script>\n" +
@@ -234,8 +280,11 @@ public class InstallerServer extends NanoHTTPD {
                 "        const progress = document.getElementById('progress');\n" +
                 "        const progressFill = document.getElementById('progressFill');\n" +
                 "        const message = document.getElementById('message');\n" +
+                "        const statusPanel = document.getElementById('statusPanel');\n" +
+                "        const statusText = document.getElementById('statusText');\n" +
                 "        \n" +
                 "        let selectedFile = null;\n" +
+                "        let pollTimer = null;\n" +
                 "        \n" +
                 "        uploadArea.addEventListener('click', () => fileInput.click());\n" +
                 "        \n" +
@@ -263,9 +312,15 @@ public class InstallerServer extends NanoHTTPD {
                 "            }\n" +
                 "        });\n" +
                 "        \n" +
+                "        function isAccepted(name) {\n" +
+                "            const n = name.toLowerCase();\n" +
+                "            return n.endsWith('.apk') || n.endsWith('.xapk') ||\n" +
+                "                   n.endsWith('.apks') || n.endsWith('.apkm');\n" +
+                "        }\n" +
+                "        \n" +
                 "        function handleFile(file) {\n" +
-                "            if (!file.name.toLowerCase().endsWith('.apk')) {\n" +
-                "                showMessage('请选择APK文件', 'error');\n" +
+                "            if (!isAccepted(file.name)) {\n" +
+                "                showMessage('请选择 .apk / .xapk / .apks / .apkm 文件', 'error');\n" +
                 "                return;\n" +
                 "            }\n" +
                 "            \n" +
@@ -292,6 +347,7 @@ public class InstallerServer extends NanoHTTPD {
                 "            progress.style.display = 'block';\n" +
                 "            progressFill.style.width = '0%';\n" +
                 "            hideMessage();\n" +
+                "            statusPanel.style.display = 'none';\n" +
                 "            \n" +
                 "            const formData = new FormData();\n" +
                 "            formData.append('apk', selectedFile);\n" +
@@ -310,16 +366,16 @@ public class InstallerServer extends NanoHTTPD {
                 "            \n" +
                 "            xhr.addEventListener('load', () => {\n" +
                 "                if (xhr.status === 200) {\n" +
-                "                    showMessage('上传成功！APK正在安装中...', 'success');\n" +
+                "                    showMessage('上传成功，正在安装...', 'info');\n" +
                 "                    progressFill.style.width = '100%';\n" +
-                "                    setTimeout(() => {\n" +
-                "                        resetForm();\n" +
-                "                    }, 3000);\n" +
+                "                    progress.style.display = 'none';\n" +
+                "                    statusPanel.style.display = 'block';\n" +
+                "                    startPollingStatus();\n" +
                 "                } else {\n" +
                 "                    showMessage('上传失败：' + xhr.responseText, 'error');\n" +
                 "                    uploadBtn.disabled = false;\n" +
+                "                    progress.style.display = 'none';\n" +
                 "                }\n" +
-                "                progress.style.display = 'none';\n" +
                 "            });\n" +
                 "            \n" +
                 "            xhr.addEventListener('error', () => {\n" +
@@ -344,6 +400,41 @@ public class InstallerServer extends NanoHTTPD {
                 "            xhr.send(formData);\n" +
                 "        });\n" +
                 "        \n" +
+                "        function startPollingStatus() {\n" +
+                "            stopPolling();\n" +
+                "            const started = Date.now();\n" +
+                "            pollTimer = setInterval(async () => {\n" +
+                "                try {\n" +
+                "                    const r = await fetch('/status', { cache: 'no-store' });\n" +
+                "                    if (!r.ok) return;\n" +
+                "                    const s = await r.json();\n" +
+                "                    statusText.textContent = s.message || s.state;\n" +
+                "                    if (s.state === 'SUCCESS') {\n" +
+                "                        showMessage('安装成功！', 'success');\n" +
+                "                        stopPolling();\n" +
+                "                        setTimeout(resetForm, 3000);\n" +
+                "                    } else if (s.state === 'FAILED') {\n" +
+                "                        showMessage(s.message || '安装失败', 'error');\n" +
+                "                        stopPolling();\n" +
+                "                        uploadBtn.disabled = false;\n" +
+                "                    } else if (s.state === 'IDLE' && Date.now() - started > 5000) {\n" +
+                "                        // 兜底：长时间空闲说明可能已完成且被清空\n" +
+                "                        stopPolling();\n" +
+                "                        uploadBtn.disabled = false;\n" +
+                "                    }\n" +
+                "                } catch (err) {\n" +
+                "                    // 网络瞬断不打断轮询\n" +
+                "                }\n" +
+                "            }, 1500);\n" +
+                "        }\n" +
+                "        \n" +
+                "        function stopPolling() {\n" +
+                "            if (pollTimer) {\n" +
+                "                clearInterval(pollTimer);\n" +
+                "                pollTimer = null;\n" +
+                "            }\n" +
+                "        }\n" +
+                "        \n" +
                 "        function showMessage(text, type) {\n" +
                 "            message.textContent = text;\n" +
                 "            message.className = 'message ' + type;\n" +
@@ -360,6 +451,7 @@ public class InstallerServer extends NanoHTTPD {
                 "            fileInfo.style.display = 'none';\n" +
                 "            uploadBtn.disabled = true;\n" +
                 "            progressFill.style.width = '0%';\n" +
+                "            statusPanel.style.display = 'none';\n" +
                 "        }\n" +
                 "    </script>\n" +
                 "</body>\n" +
@@ -367,74 +459,141 @@ public class InstallerServer extends NanoHTTPD {
     }
 
     private Response handleFileUpload(IHTTPSession session) {
+        InstallStatusTracker tracker = InstallStatusTracker.get();
         try {
+            tracker.set(InstallStatusTracker.State.UPLOADING, "正在接收上传...");
+
             Map<String, String> files = new HashMap<>();
-            Map<String, String> parms = new HashMap<>();
-            
+
             // parseBody会解析multipart/form-data请求体，将文件保存到临时文件
             // files map中会包含字段名和临时文件路径的映射
             session.parseBody(files);
-            
+
             Log.d(TAG, "解析上传请求，files keys: " + files.keySet());
-            
-            // NanoHTTPD会将上传的文件保存到临时文件，key是表单字段名
+
+            // 优先按表单字段名 "apk" 取；否则从所有字段里挑一个看起来像安装包的
             String tempFile = files.get("apk");
+            String originalName = pickOriginalName(session, "apk");
+
             if (tempFile == null || tempFile.isEmpty()) {
-                // 尝试其他可能的key（可能是其他字段名）
                 for (String key : files.keySet()) {
                     String value = files.get(key);
-                    if (value != null && !value.isEmpty() && 
-                        (key.toLowerCase().contains("apk") || 
-                         key.toLowerCase().contains("file") ||
-                         value.toLowerCase().endsWith(".apk"))) {
+                    if (value != null && !value.isEmpty()) {
                         tempFile = value;
-                        Log.d(TAG, "找到文件，key: " + key + ", value: " + value);
+                        if (originalName == null) {
+                            originalName = pickOriginalName(session, key);
+                        }
+                        Log.d(TAG, "回退到字段: " + key);
                         break;
                     }
                 }
             }
-            
+
             if (tempFile == null || tempFile.isEmpty()) {
                 Log.e(TAG, "未找到上传的文件，所有keys: " + files.keySet());
+                tracker.set(InstallStatusTracker.State.FAILED, "未找到上传的文件");
                 return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "未找到上传的文件");
             }
 
             File tempApkFile = new File(tempFile);
             if (!tempApkFile.exists()) {
                 Log.e(TAG, "临时文件不存在: " + tempFile);
+                tracker.set(InstallStatusTracker.State.FAILED, "临时文件不存在");
                 return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "临时文件不存在");
             }
 
             long fileSize = tempApkFile.length();
-            Log.d(TAG, "接收到文件上传，临时文件: " + tempFile + ", 大小: " + fileSize + " bytes (" + (fileSize / 1024 / 1024) + " MB)");
+            Log.d(TAG, "接收到文件，临时路径: " + tempFile + ", 大小: " + fileSize + " bytes (" + (fileSize / 1024 / 1024) + " MB), 原文件名: " + originalName);
 
-            // 将文件移动到我们的目录
-            String fileName = "app_" + System.currentTimeMillis() + ".apk";
-            File apkFile = new File(uploadDir, fileName);
-            
-            // 复制文件
-            copyFile(tempApkFile, apkFile);
-            Log.d(TAG, "文件复制完成，目标文件: " + apkFile.getAbsolutePath() + ", 大小: " + apkFile.length());
-            
-            // 删除临时文件
-            if (tempApkFile.delete()) {
-                Log.d(TAG, "临时文件已删除");
-            } else {
+            // 保留原始扩展名，便于 FileListActivity 区分 APK 与 XAPK
+            String ext = pickExtension(originalName);
+            String savedName = "pkg_" + System.currentTimeMillis() + ext;
+            String displayName = originalName != null ? originalName : savedName;
+            File savedFile = new File(uploadDir, savedName);
+
+            copyFile(tempApkFile, savedFile);
+            Log.d(TAG, "文件保存完成: " + savedFile.getAbsolutePath() + ", 大小: " + savedFile.length());
+
+            if (!tempApkFile.delete()) {
                 Log.w(TAG, "临时文件删除失败: " + tempFile);
             }
 
-            // 在后台线程中安装APK
-            new InstallApkTask().execute(apkFile);
+            tracker.setFileName(displayName);
+
+            // 按扩展名分发安装路径
+            final File fileToInstall = savedFile;
+            final String displayNameFinal = displayName;
+            installExecutor.submit(() -> {
+                try {
+                    if (XapkInstaller.isXapk(savedName)) {
+                        XapkInstaller.install(context, fileToInstall, displayNameFinal);
+                    } else {
+                        installSingleApk(fileToInstall, displayNameFinal);
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "安装失败", e);
+                    InstallStatusTracker.get().set(InstallStatusTracker.State.FAILED,
+                            "安装失败：" + e.getMessage());
+                }
+            });
 
             return newFixedLengthResponse(Response.Status.OK, "text/plain", "文件上传成功，正在安装...");
         } catch (IOException e) {
             Log.e(TAG, "处理文件上传失败 - IOException", e);
-            e.printStackTrace();
+            tracker.set(InstallStatusTracker.State.FAILED, "上传失败: " + e.getMessage());
             return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "上传失败: " + e.getMessage());
         } catch (Exception e) {
             Log.e(TAG, "处理文件上传失败", e);
-            e.printStackTrace();
+            tracker.set(InstallStatusTracker.State.FAILED, "上传失败: " + e.getMessage());
             return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "上传失败: " + e.getMessage());
+        }
+    }
+
+    /** 从 multipart 解析后 NanoHTTPD 暴露的 parms 里拿原始文件名（同名字段）。 */
+    private static String pickOriginalName(IHTTPSession session, String fieldName) {
+        Map<String, String> parms = session.getParms();
+        if (parms == null) return null;
+        String name = parms.get(fieldName);
+        return (name != null && !name.isEmpty()) ? name : null;
+    }
+
+    /** 抽取已知支持的安装包扩展名，未识别时回退到 .apk。 */
+    private static String pickExtension(String name) {
+        if (name == null) return ".apk";
+        String lower = name.toLowerCase();
+        if (lower.endsWith(".xapk")) return ".xapk";
+        if (lower.endsWith(".apks")) return ".apks";
+        if (lower.endsWith(".apkm")) return ".apkm";
+        return ".apk";
+    }
+
+    private void installSingleApk(File apkFile, String displayName) {
+        // 普通 APK 沿用 ACTION_VIEW，行为与历史版本一致；状态停在 PENDING_USER。
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+            Uri apkUri;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                apkUri = FileProvider.getUriForFile(
+                        context,
+                        context.getPackageName() + ".fileprovider",
+                        apkFile
+                );
+            } else {
+                apkUri = Uri.fromFile(apkFile);
+            }
+
+            intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            context.startActivity(intent);
+
+            InstallStatusTracker.get().set(InstallStatusTracker.State.PENDING_USER,
+                    "已在 TV 上弹出安装确认：" + displayName);
+            Log.d(TAG, "APK 安装请求已发送: " + apkFile.getName());
+        } catch (Exception e) {
+            Log.e(TAG, "安装APK失败", e);
+            InstallStatusTracker.get().set(InstallStatusTracker.State.FAILED,
+                    "安装失败：" + e.getMessage());
         }
     }
 
@@ -474,41 +633,4 @@ public class InstallerServer extends NanoHTTPD {
             }
         }
     }
-
-    private class InstallApkTask extends AsyncTask<File, Void, Boolean> {
-        @Override
-        protected Boolean doInBackground(File... files) {
-            File apkFile = files[0];
-            try {
-                // 安装APK
-                Intent intent = new Intent(Intent.ACTION_VIEW);
-                intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                
-                Uri apkUri;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    // Android 7.0及以上使用FileProvider
-                    apkUri = FileProvider.getUriForFile(
-                        context,
-                        context.getPackageName() + ".fileprovider",
-                        apkFile
-                    );
-                } else {
-                    // Android 7.0以下直接使用file://
-                    apkUri = Uri.fromFile(apkFile);
-                }
-                
-                intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-                context.startActivity(intent);
-
-                // 不再自动删除APK文件，保留文件供用户手动管理
-                Log.d(TAG, "APK安装请求已发送");
-
-                return true;
-            } catch (Exception e) {
-                Log.e(TAG, "安装APK失败", e);
-                return false;
-            }
-        }
-    }
 }
-
